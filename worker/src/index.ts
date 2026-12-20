@@ -13,7 +13,7 @@ export interface Env extends BusEnv, GyeonggiEnv {
   SUBWAY_COORDINATOR: DurableObjectNamespace<SubwayCoordinator>;
   IP_RATE_LIMITER: RateLimit;
 }
-export const COORDINATOR_NAME = 'global-v1';
+const COORDINATOR_NAME = 'global-v1';
 const UPSTREAM_TIMEOUT_MS = 5_000;
 const MAX_BODY_BYTES = 1_048_576;
 interface Result { status: number; body: string; headers?: Record<string, string>; }

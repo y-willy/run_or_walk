@@ -9,9 +9,7 @@
 - 개인 걷기 분석, 설정 속도와 GPS를 결합한 도보시간 보정
 - 화면이 꺼져도 이어지는 알림과 1·2·3회 / 2초 연속 햅틱 안내
 
-> **문서 기준:** 2026-10-30 한국 시각, `main`에 반영한 앱·Worker 소스 [`9e218b8`](https://github.com/y-willy/run_or_walk/commit/9e218b805bc993d8eaba8b9add4e3de9f2d9c53a) 기준. 현재는 공식 API 연동과 자동화 검증을 진행 중인 Android 프로토타입입니다. 구현 상태, 운영 API 확인, 실기기 검증을 아래에서 구분합니다.
->
-> 사용자에게 표시하는 앱 이름은 **탑승의 민족**입니다. 저장소 `y-willy/run_or_walk`, 패키지 `com.example.run_or_walk`, 기존 코드 식별자는 유지합니다.
+이 문서는 `main`의 [48ccf1d](https://github.com/y-willy/run_or_walk/commit/48ccf1dac9d56dee163dcb4afdcac3dee673129e)에서 시작한 검증과 이번 Worker 수정을 반영합니다. 최근 변경으로 안전 여유시간을 **0초**까지 낮출 수 있습니다. 기본값은 **120초**입니다. [실행 결과와 미검증 범위](#현재-검증-결과)를 함께 확인하세요.
 
 ## 목차
 
@@ -21,6 +19,7 @@
 - [시스템 구조](#시스템-구조)
 - [지원 지역과 데이터 정책](#지원-지역과-데이터-정책)
 - [현재 검증 결과](#현재-검증-결과)
+- [AI 활용 개발 과정](#ai-활용-개발-과정)
 - [설치 및 APK 빌드](#설치-및-apk-빌드)
 - [Worker 설정 및 배포](#worker-설정-및-배포)
 - [한계와 발전 계획](#한계와-발전-계획)
@@ -36,12 +35,12 @@
 
 현재 화면은 **경로 찾기 / 지도·도착정보 / 자주 타는 버스 / 설정**의 네 탭과 앱 정보·내 걷기 분석 화면으로 구성됩니다.
 
-여기서 **구현 완료**는 해당 코드와 대상 동작이 구현됐다는 뜻입니다. 운영 API의 모든 지역·시간대나 모든 휴대폰에서의 동작 검증까지 포함하지 않습니다.
+아래 표는 소스에서 확인한 기능 범위를 설명합니다. 예를 들어 여유시간을 0초로 설정하면 별도의 준비 시간을 빼지 않습니다. 차량 도착까지 180초가 남고 도보에 120초가 걸린다면 여유는 60초로 ‘놓칠 수 있어요’에 해당합니다. 기본 설정에서는 여유가 −60초가 되어 ‘뛰세요’로 바뀝니다. 신호와 도로 상황을 먼저 확인하세요.
 
 | 기능 | main의 상태 | 사용자가 할 수 있는 일과 범위 |
 | --- | --- | --- |
 | 장소·경로 검색 | 구현 완료 | 카카오 연동 API로 출발지·목적지를 검색하고 최대 3개 대중교통 경로 중 선택합니다. 첫 버스·지하철 승차 지점과 첫 구간 하차 지점을 구분합니다. |
-| 정류장 직접 검색·즐겨찾기 | 부분 구현 | 버스 정류장 이름·서울 ARS 번호·지하철역을 검색하고 노선·방향·열차를 선택합니다. 버스 즐겨찾기는 공식 ID, 별칭, 순서, 저장·복원을 지원합니다. 지하철 즐겨찾기는 구현하지 않았습니다. |
+| 정류장 직접 검색·즐겨찾기 | 부분 구현 | 버스 정류장 이름·서울 ARS 번호·지하철역을 검색하고 노선·방향·열차를 선택합니다. 버스 즐겨찾기는 공급자·정류소·노선·방향으로 중복을 구분합니다. 별칭과 순서를 포함해 최대 50건을 저장하며 실시간 ETA는 다시 조회합니다. 지하철 즐겨찾기는 구현하지 않았습니다. |
 | 공식 실시간 도착정보 | 부분 구현 | 서울 지하철·서울 버스·경기 GBIS 어댑터, 첫/다음 차량 ETA, 공식 정류소·노선·방향 대조를 구현했습니다. 실제 공급 범위와 인증·운행 상태에 따라 수신 가능 여부가 달라집니다. |
 | GPS 기반 도보 안내·지도 | 구현 완료 | 실제 보행 경로 좌표와 남은 거리·시간을 사용하고 GPS 이동에 따라 갱신합니다. 현위치 → 출발지는 파란색, 출발지 → 목적지는 초록색으로 표시하며 서비스 전환 후에도 유효한 좌표를 재사용합니다. 최종 기기 렌더링은 추가 검증 대상입니다. |
 | 실시간 행동 판단 | 부분 구현 | 유효한 ETA·도보시간·안전 여유시간으로 상태를 계산합니다. 달리기 시간 계산값은 있지만, 현재 상태 분류는 아래의 여유시간 구간을 사용합니다. 달리기 탑승 가능성의 검증은 추가 과제입니다. |
@@ -157,7 +156,7 @@ flowchart TD
 | --- | --- | --- |
 | 수도권 지하철 | 서울시 실시간 지하철 API와 동봉 공식 역 목록에 연결되는 역·호선 | 공식 실시간 ETA 또는 열차 위치 수신. 전체 수도권의 모든 운영사·역을 보장하는 범위는 아님 |
 | 지하철 시간표 | 서울교통공사 1~9호선 자료와 코레일 수인분당선 자료 | 유효 운행일·정차 경로가 맞을 때 사용. 코레일 전 구간을 포괄하지 않으며 수인분당선 토요일 적용은 보류. 현재 동봉 9호선 평일 자료는 2026-11-15까지 사용 |
-| 서울 버스·서울 소속 광역버스 | 서울 버스 정류소·노선·도착정보 API. 유형 2~6 및 심야 유형 15 조회 처리 | N37 실제 정류소·방향·ETA 확인 기록 있음. 유형 15는 조회·서비스 요청·선택 복원의 공통 검증에 포함 |
+| 서울 버스·서울 소속 광역버스 | 서울 버스 정류소·노선·도착정보 API. 유형 2~6 및 심야 유형 15 조회 처리 | N37 정류소·방향·ETA 관련 과거 기록 있음. 유형 15는 조회·서비스 요청·선택 복원의 공통 검증에 포함 |
 | 경기 버스·경기 소속 광역버스 | GBIS 버스도착정보 v2 및 정류소정보 v2. 정류소·노선·순서가 연결되는 서비스 | M5107 등의 연결·ETA 처리 코드와 회귀 테스트 있음. 이번 README 작업에서 경기권 노선을 새로 실조회하지 않았으며 전 노선 검증 완료로 표시하지 않음 |
 | 인천·공항버스 및 기타 지역 | 별도 공급자 연동이 필요한 범위 | 현재 서울/GBIS 연결 범위 밖의 버스를 서울 노선으로 임의 분류하지 않음 |
 
@@ -193,43 +192,42 @@ flowchart TD
 
 ## 현재 검증 결과
 
-### 문서 작성 시 main 검증
+[48ccf1d](https://github.com/y-willy/run_or_walk/commit/48ccf1dac9d56dee163dcb4afdcac3dee673129e) 기반 코드와 Worker 수정본에서 **328건 중 242건이 통과했고 86건은 실행하지 못했습니다.** 실행한 테스트에서 실패·오류와 건너뜀은 각각 0건입니다. 정식 Android 빌드는 의존성 다운로드 단계에서 실패했습니다.
 
-2026-10-30에 지도·시작 버튼 수정 `9e218b8`을 반영한 main 병합 대상 코드에서 실행했습니다. 문서 작성 외의 새 기능 수정은 하지 않았으며, 앞서 검증한 수정 브랜치를 함께 반영했습니다.
+| 대상 | 통과 | 실패·오류 | 건너뜀 | 미실행 |
+| --- | ---: | ---: | ---: | ---: |
+| Android JVM 단위·통합 테스트 36개 클래스 | 238 | 0 | 0 | 0 |
+| Robolectric 기반 Compose UI 테스트 14개 클래스 | — | — | — | 54 |
+| 그 외 Robolectric 테스트 6개 클래스 | — | — | — | 32 |
+| Worker 모델 테스트 | 3 | 0 | 0 | 0 |
+| Worker 로컬 HTTP 통합 테스트 | 1 | 0 | 0 | 0 |
+| **합계** | **242** | **0** | **0** | **86** |
 
-| 검증 | 결과 | 의미 |
-| --- | --- | --- |
-| `:app:compileDebugKotlin` | 성공 | Kotlin 컴파일 |
-| `:app:testDebugUnitTest` | **321건 통과, 실패 0, 오류 0, 건너뜀 0** | JUnit·Robolectric·Compose 테스트의 합계. 모든 항목이 실기기 테스트인 것은 아님 |
-| `:app:assembleDebug` | 성공 | 디버그 APK 생성 |
-| Worker 모델 테스트 | 3건 통과 | 심야 유형 분류, ETA/캐시 만료, 타 공급자 제외. 모의 원본 응답 사용 |
-| `npm run check` | 성공 | Worker TypeScript 정적 검사 |
-| `npm run build` | 성공 | 로컬 배포 dry-run. 운영 배포를 수행한 결과가 아님 |
+**정식 Android 빌드**는 JDK 25, SDK 37.0, Build Tools 36.0.0에서 [전체 테스트와 빌드 명령](#linux와-macos)을 다시 실행했습니다. `devrepo.kakao.com`에서 Kakao Maps SDK 2.15.2의 POM 요청에 HTTP 403을 반환했습니다. `:app:compileDebugKotlin`과 `:app:assembleDebug`는 완료되지 않았으며 디버그 APK를 생성하지 못했습니다.
 
-Android 테스트 결과는 실행 후 `app/build/reports/tests/testDebugUnitTest/index.html`, 원본 JUnit XML은 `app/build/test-results/testDebugUnitTest/`에서 확인할 수 있습니다. 위 수치는 병합 대상 코드에서 다시 실행한 결과이며, 과거 브랜치별 통과 건수를 더한 값이 아닙니다.
+**Android 부분 검증**에는 저장소 밖의 임시 Gradle 프로젝트를 사용했습니다. Kakao SDK 의존성, `PaceNudgeApplication`의 지도 초기화와 `MapLoadFailure`를 제외하고 지도 패널을 호출하면 오류가 나도록 분리했습니다. 나머지 앱 Kotlin 코드와 원본 테스트 소스는 컴파일됐습니다. 일반 JVM 테스트를 다시 실행하고 이번에 생성된 36개 JUnit XML의 테스트 결과를 합산했습니다.
 
-### 실제 API·모의 데이터·실기기 구분
+**미실행 86건**은 Robolectric 런타임이 필요한 테스트입니다. 임시 프로젝트에서도 전체 테스트를 시도했으나 Maven Central이 연결한 `gcp.mirrors.maven.org`에서 `nativeruntime-dist-compat:1.0.18` 다운로드가 HTTP 403으로 차단됐습니다. `javap`으로 컴파일된 JUnit 테스트 메서드를 세고 `createEmptyComposeRule` 사용 여부에 따라 UI 테스트와 서비스·위치 공유 등 나머지 검사를 구분했습니다.
 
-- **실제 API 기록:** [N37 검증](docs/N37_NIGHT_BUS_FIX_20261030.md)과 [호출 기록](docs/validation/n37-20261030/live-api-proof.txt)에 카카오 길찾기, 서울 공식 정류소·노선·방향 확인, 유효 ETA 2건 수신이 남아 있습니다. 실제 응답에 공개 장소의 모의 GPS를 결합한 판단 결과는 `RELAXED`였으며 화면·서비스 계산 결과가 일치했습니다.
-- **실제 지하철 응답과 테스트 UI:** [망포 ETA·APK 시간표 검증](docs/APK_TIMETABLE_LOADING_PROOF_20261026.md)은 운영 HTTPS 응답을 두 번 받아 APK의 시간표와 Compose 카드에 연결한 기록입니다. 물리적 휴대폰 화면 캡처와 구분합니다.
-- **모의·재생 검증:** 저장된 공식 JSON, 제어된 GPS·시계·ETA로 방향·신선도·다음 차량·걷기 보정·진동 조건과 새로고침 연속성을 검사합니다. [연속성 검증 기록](docs/GUIDANCE_UNKNOWN_STABILITY_20261029.md)을 참고할 수 있습니다.
-- **실기기:** 사용자 제보로 지도 인증·ETA·버튼·파란 선 문제가 보고됐습니다. 제보는 오류 관찰로 다루며 수정 후 실기기 통과 결과로 계산하지 않습니다. 현재 확인 가능한 기록만으로 GPS 정확도, 실제 보폭, 지도 최종 렌더링, 실제 차량 탑승, 화면 종료·장시간 절전 알림, 하드웨어 진동이 모두 검증됐다고 할 수 없습니다.
-- **이번 문서 작업:** 운영 API를 새로 호출하거나 Worker를 배포하지 않았습니다. 위 실제 API 결과는 날짜가 명시된 기존 실행 기록입니다.
+**Worker**는 Node.js 24에서 `npm ci`로 의존성을 설치한 뒤 `npm run check`, `npm run build`, `npm test`를 통과했습니다. 빌드는 배포 없는 dry run으로 진행했습니다.
 
-### main에 반영한 안정화와 남은 확인사항
+### 회귀 검증 범위
 
-[`9e218b8`](https://github.com/y-willy/run_or_walk/commit/9e218b805bc993d8eaba8b9add4e3de9f2d9c53a)에는 이전 지도 수정 `27b2016`도 포함됩니다.
+| 기능 | 실행한 대표 테스트와 확인 범위 |
+| --- | --- |
+| 실시간 ETA | `OfficialEtaIntegrationTest`, `ArrivalRefreshStabilityTest`, `StationSubwayEtaRegressionTest`에서 공식 응답 재생, 만료와 갱신 처리 확인. Worker 모델은 합성 응답으로 심야 유형 15, 캐시 카운트다운, 타 공급자 제외를 검사 |
+| GPS 보정 | `PacePolicyContinuationTest`, `SettingsBasedWalkingGuidanceTest`로 부정확한 표본 제외, 정지·속도 누락 시 설정 속도 사용 확인 |
+| 이동 판단 | `MovementAdviceTest`로 여유시간 경계와 0초 설정 확인. 설정 화면 조작을 다루는 `SettingsInlineUiTest`는 미실행 |
+| 즐겨찾기 | `FavoriteBusTest`, `FavoriteConcurrencyFollowupTest`에서 공식 승차 정보 복원과 동시 갱신 검사 |
+| 백그라운드 알림·진동 | `NextVehiclePolicyTest`, `MovementAdviceTest`, `GuidanceRevisionTimingTest`로 접근 알림 중복 방지, 진동 패턴과 재발생 제한 검사. 서비스 생명주기와 OS 진동 호출은 미검증 |
 
-- **심야버스 시작·복원:** 조회·서비스 요청·저장 복원에서 유형 15를 공통으로 허용하고, 별도 도보 재조회가 유효한 선택의 시작 버튼을 막지 않도록 했습니다. Compose 버튼 활성화·클릭과 Robolectric 서비스 시작·종료를 검사했습니다.
-- **파란 접근 경로:** 선의 표시 순서·카메라 범위·도로 보정 좌표 재사용을 보완했습니다. 유효한 도보 좌표를 별도 지도 조회 전에 제공하고, 서비스 인계 후에도 같은 승차 지점의 좌표를 사용합니다. 다른 정류소·출발지·만료 자료는 구분합니다.
-- **실제 API 좌표 연결:** [추가 검증 기록](docs/validation/monitor-start-blue-20261030/live-api-proof.txt)에서 N37 방향·서비스 요청 직렬화, 종각역 → 종로2가.삼일교의 실제 도보 좌표 25개와 파란/초록 경로 전달을 확인했습니다. GPS는 공개 역 위치를 사용한 모의 입력이며 휴대폰 지도 렌더링 검증과 구분합니다.
+**실기기에서 추가로 확인할 항목**은 실제 도보 중 GPS 오차, 지도 인증과 경로 렌더링, 화면을 끈 상태의 알림 유지·종료, 진동 횟수·세기, 배터리 최적화 영향입니다. 운영 교통 API의 최신 응답과 배포된 Worker도 이번 실행에서 확인하지 않았습니다. [과거 검증 자료](docs/validation)는 이번 집계에서 제외했습니다.
 
-| 남은 항목 | 확인한 상태 | 필요한 확인 |
-| --- | --- | --- |
-| 서울 전체 경유 정류장 API | 기존 운영 조회에서 `BUS_UPSTREAM_KEY_REJECTED` 기록. 가능한 경우 별도 공식 정류소·노선 서비스의 순서로 방향 확인 | 원본 서비스 인증·승인 범위 확인 필요. ETA 수신 성공과 별도 문제 |
-| 배포 소스와 운영 Worker | 저장소 소스와 계정에 실제 배포된 버전이 일치한다는 최신 검증 없음 | 기존 Secret·바인딩·migration 및 인증된 환경에서 배포 상태 확인 필요 |
+## AI 활용 개발 과정
 
-추가 수정의 상세 원인·테스트 구분은 [시작 버튼·지도 보완 보고](docs/MONITOR_START_BLUE_ACCESS_FIX_20261030.md)를 참고합니다. 개별 작업 문서는 작성 당시의 브랜치 상태를 기록하므로 현재 반영 여부는 이 README의 기준 소스와 main 이력으로 확인합니다.
+Codex가 원격 `main`의 커밋을 대조하고 Gradle 설정, Worker 진입점과 테스트를 읽어 검증 순서를 정했습니다. Worker의 타입 검사와 번들 생성이 성공한 뒤에도 로컬 실행을 시도해 `workerd`가 문자열 `COORDINATOR_NAME`을 처리기로 읽다가 시작에 실패하는 현상을 재현했습니다.
+
+상수를 참조하는 곳이 진입점 내부뿐임을 확인하고 `export`만 제거했습니다. Durable Object 선택에 사용하는 이름은 유지했습니다. [런타임 회귀 테스트](worker/tests/worker-runtime.test.mjs)는 실제 로컬 Worker를 띄워 정상 상태 조회(200), 역 이름 누락(400), 없는 경로(404), 잘못된 메서드(405)의 응답 본문까지 비교합니다. 결과 집계에는 테스트 러너와 빌드 출력만 사용합니다.
 
 ## 설치 및 APK 빌드
 
@@ -238,8 +236,8 @@ Android 테스트 결과는 실행 후 `app/build/reports/tests/testDebugUnitTes
 | 항목 | 저장소 설정·확인 환경 |
 | --- | --- |
 | Android Studio | 현재 AGP/Gradle을 지원하는 버전. Gradle 실행 JDK와 Android SDK 경로 설정 필요 |
-| JDK | **빌드 확인 환경 JDK 25**. Java 소스 호환성 11 설정과 Gradle 실행용 JDK는 별개 |
-| Android SDK | compile/target **37**, Android SDK 플랫폼 **37.0** 설치. 실행 최소 버전 **API 26** |
+| JDK | Gradle 데몬이 요구하는 **JDK 25**. Java 소스 호환성 11 설정과 Gradle 실행용 JDK는 별개 |
+| Android SDK | compile/target **37**, Android SDK 플랫폼 **37.0**, Build Tools **36.0.0** 설치. 실행 최소 버전 **API 26** |
 | 빌드 도구 | Gradle Wrapper **9.6.0**, Android Gradle Plugin **9.4.1**, Kotlin **2.2.10** |
 | Worker 개발 | Node.js **22 이상**. 이번 Worker 모델 테스트는 Node.js 24에서 확인 |
 
@@ -271,6 +269,16 @@ SUBWAY_GATEWAY_URL=https://run-or-walk.willy0723.workers.dev
 - 서울·경기 **공식 교통 API 키는 앱에 넣지 않고 Worker Secret에 저장**합니다. 실제 키·토큰·서명 파일은 소스, README, 명령문 인수, 로그에 넣거나 커밋하지 않습니다.
 
 기기에는 Google Play 서비스, 인터넷, 위치 서비스가 필요합니다. 위치 권한을 허용하고, Android 13 이상에서는 백그라운드 안내 알림 권한을, Android 10 이상에서는 걸음 센서 사용 시 신체 활동 권한을 확인합니다. 지도 인증 오류 시 앱의 지도 인증 설정 화면에서 패키지·설치 서명 정보를 확인할 수 있습니다.
+
+### Linux와 macOS
+
+저장소 루트에서 JDK 25와 Android SDK를 연결하고 아래 명령을 실행합니다. Google Maven, Maven Central, Gradle 배포 서버 및 `devrepo.kakao.com`에 접근할 수 있어야 합니다. 네트워크가 제한된 환경에서는 Maven Central이 대용량 파일을 받을 때 연결하는 `gcp.mirrors.maven.org`도 확인하세요. 지도 SDK 다운로드와 앱 실행용 키 설정은 별개입니다.
+
+```bash
+bash gradlew :app:test :app:compileDebugKotlin :app:assembleDebug --continue --no-configuration-cache
+```
+
+단위·통합·Compose UI 테스트는 [app/src/test](app/src/test)에 있습니다. 보고서는 `app/build/reports/tests/testDebugUnitTest/index.html`, 원본 XML은 `app/build/test-results/testDebugUnitTest/`에서 확인합니다. 별도 `app/src/androidTest` 기기 테스트는 없습니다.
 
 ### PowerShell 빌드
 
@@ -308,9 +316,10 @@ cd worker
 npm.cmd ci
 npm.cmd run check
 npm.cmd run build
-# 모델 테스트: Node.js 24에서 확인
-node --experimental-transform-types --test tests/seoul-night-bus.test.mjs
+npm.cmd test
 ```
+
+Linux에서는 `worker/`에서 `npm ci && npm run check && npm run build && npm test`를 실행합니다. Node.js 24에서 `npm test`가 TypeScript 매개변수 속성 변환을 활성화합니다. 로컬 서버는 `npm run dev -- --local`로 시작하고 `GET /health`의 200 응답과 `{"status":"ok"}`를 확인합니다. 상태 조회에는 교통 API 키가 필요하지 않습니다.
 
 `npm run build`는 `wrangler deploy --dry-run --outdir dist`이며 실제 업로드를 하지 않습니다. 운영 배포는 기존 Worker가 있는 계정과 Secret·바인딩·migration을 확인한 인증 환경에서 별도로 실행합니다.
 
@@ -355,7 +364,7 @@ ZIP 다운로드가 필요하면 [main 소스 ZIP](https://github.com/y-willy/ru
 | [SubwayTimetableAnalysis.kt](app/src/main/java/com/example/run_or_walk/SubwayTimetableAnalysis.kt), [시간표 자산](app/src/main/assets/timetables/README.md) | 열차 위치·공식 시간표 추정 |
 | [JourneyMonitoringService.kt](app/src/main/java/com/example/run_or_walk/JourneyMonitoringService.kt), [Controller](app/src/main/java/com/example/run_or_walk/JourneyMonitoringController.kt) | 화면 꺼짐 안내와 데이터 인계 |
 | [worker/src](worker/src), [worker/wrangler.jsonc](worker/wrangler.jsonc) | 공식 API 중계, SQLite 캐시·호출 제한과 배포 구성 |
-| [app/src/test](app/src/test), [worker/tests](worker/tests) | 단위·Compose·서비스 모의 검증과 Worker 모델 테스트 |
+| [app/src/test](app/src/test), [worker/tests](worker/tests) | 단위·Compose·서비스 모의 검증과 Worker 모델·HTTP 통합 테스트 |
 | [docs](docs), [gateway](gateway/README.md) | 시점별 구현·검증 기록과 이전 Python 중계 대안 |
 
 소스코드는 [MIT License](LICENSE)를 따릅니다. 지도·공공데이터·시간표의 이용 및 재배포 조건은 각 제공기관의 조건을 따로 확인해야 합니다. 앱 정보 화면의 출처 링크와 시간표 자산 문서에 관련 근거를 보관합니다.
