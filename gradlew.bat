@@ -20,6 +20,7 @@
 @rem ##########################################################################
 @rem
 @rem  Gradle startup script for Windows
+@rem  Run app tests with gradlew.bat :app:testDebugUnitTest
 @rem
 @rem ##########################################################################
 

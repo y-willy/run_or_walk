@@ -1,3 +1,4 @@
+# Only the gateway server and station list enter the Docker build context.
 **
 !gateway/
 !gateway/server.py

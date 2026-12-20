@@ -19,6 +19,7 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // Kakao Maps SDK for the Android app.
         maven(
             "https://devrepo.kakao.com/nexus/repository/kakaomap-releases/"
         )

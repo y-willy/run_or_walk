@@ -355,6 +355,8 @@ ZIP 다운로드가 필요하면 [main 소스 ZIP](https://github.com/y-willy/ru
 
 ## 코드 및 문서 안내
 
+[Android 앱](app/)과 [교통 정보 Worker](worker/README.md)는 각각 Gradle과 npm으로 빌드합니다.
+
 | 위치 | 역할 |
 | --- | --- |
 | [MainActivity.kt](app/src/main/java/com/example/run_or_walk/MainActivity.kt), [DashboardScreen.kt](app/src/main/java/com/example/run_or_walk/DashboardScreen.kt) | 화면·탭, 검색·선택, 도보·ETA 연결 |

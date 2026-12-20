@@ -4,6 +4,7 @@
 Only the Python standard library is needed. This does not fetch a timetable, guess a
 holiday, remove train prefixes, fill missing endpoint times, or manufacture stations.
 """
+# See app/src/main/assets/timetables/README.md for input sources and build commands.
 from __future__ import annotations
 
 import argparse

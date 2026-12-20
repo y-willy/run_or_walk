@@ -14,7 +14,7 @@
 .cxx
 local.properties
 
-# 개인 환경설정 및 API 키
+# 로컬 설정, API 키 및 앱 서명 파일
 local.properties
 *.jks
 *.keystore

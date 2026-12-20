@@ -4,6 +4,7 @@ Run-or-walk Worker source. Requires Node.js 22 or later.
 cd worker
 npm ci
 npm run check
+npm test
 npm run build
 ```
 
