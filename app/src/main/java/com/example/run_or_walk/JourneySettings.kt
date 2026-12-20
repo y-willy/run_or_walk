@@ -57,6 +57,7 @@ data class JourneySettings(
     companion object {
         const val MIN_SPEED_KMH = 2.0
         const val MAX_SPEED_KMH = 7.0
+        // A zero buffer lets users skip the extra boarding time.
         const val MIN_BUFFER_SECONDS = 0
         const val MAX_BUFFER_SECONDS = 600
 
