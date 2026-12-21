@@ -17,6 +17,12 @@ import kotlinx.coroutines.launch
 /** Survives Activity recreation and persists only explicit static choices across app restarts. */
 internal class JourneySessionViewModel(application: Application) : AndroidViewModel(application) {
     val displayClock=GuidanceDisplayClock(System.currentTimeMillis(),android.os.SystemClock.elapsedRealtime(),android.os.SystemClock::elapsedRealtime)
+    // Preserve per-session response ages and provider cooldowns across Activity recreation.
+    val subwayRepository = SeoulSubwayRepository(application)
+    val timetableRepository = OfficialTimetableRepository(application)
+    val busRepository = SeoulBusRepository()
+    val gyeonggiRepository = GyeonggiBusRepository()
+    val gyeonggiLookupRepository = GyeonggiBusLookupRepository()
     val favorites = FavoriteBusStore(application)
     val favoriteArrivals = FavoriteBusArrivalLoader()
     val walkingAnalysis = WalkingAnalysisController(application)

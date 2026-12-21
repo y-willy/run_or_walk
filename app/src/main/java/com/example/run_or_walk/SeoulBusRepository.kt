@@ -93,32 +93,38 @@ class SeoulBusRepository(
         val query = params.entries.joinToString("&") { "${it.key}=${it.value.busQueryValue()}" }
         val key = "$path?$query"
         val requestBackoff = if (path == "/bus/route-stops") routeInfoBackoff else backoff
+        fun checkBackoff() {
+            val now = System.currentTimeMillis()
+            sharedRateBackoff.check(now)
+            requestBackoff.check(now)
+        }
         mutexes.getOrPut(key) {Mutex()}.withLock {
-          permits.withPermit {
             currentCoroutineContext().ensureActive()
-            sharedRateBackoff.check(System.currentTimeMillis())
-            requestBackoff.check(System.currentTimeMillis())
-            val attempt = System.nanoTime()
+            checkBackoff()
+            // A cached stop or ETA needs no network slot, even when both slots are busy.
             val previous = cache[key]
-            if (previous != null && attempt - previous.attemptedAtNanos in 0L until BUS_REQUEST_INTERVAL_NANOS) {
+            if (previous != null && System.nanoTime() - previous.attemptedAtNanos in 0L until BUS_REQUEST_INTERVAL_NANOS) {
                 previous.failure?.let { throw it }
-                return@withPermit requireNotNull(previous.body)
+                return@withLock requireNotNull(previous.body)
             }
-            try {
-                val requestUrl="${base.toASCIIString().trimEnd('/')}$key"
-                val body=transport?.invoke(requestUrl) ?: request(requestUrl)
-                cache[key] = CachedBusResponse(attempt, body)
-                body
-            } catch (cancelled: CancellationException) {
-                cache[key] = CachedBusResponse(attempt, failure = busConnectionFailure())
-                throw cancelled
-            } catch (failure: SeoulBusApiException) {
-                if (failure.serverCode in setOf("IP_RATE_LIMITED","BUS_GATEWAY_RATE_LIMITED","RATE_LIMITER_UNAVAILABLE"))
-                    sharedRateBackoff.record(failure) else requestBackoff.record(failure)
-                cache[key] = CachedBusResponse(attempt, failure = failure)
-                throw failure
+            permits.withPermit {
+                currentCoroutineContext().ensureActive()
+                checkBackoff() // Another request may have received Retry-After while this one waited.
+                val attempt = System.nanoTime()
+                // Cache provider failures only. Cancelling a selection should permit an immediate retry.
+                try {
+                    val requestUrl = "${base.toASCIIString().trimEnd('/')}$key"
+                    val body = transport?.invoke(requestUrl) ?: request(requestUrl)
+                    currentCoroutineContext().ensureActive()
+                    cache[key] = CachedBusResponse(attempt, body)
+                    body
+                } catch (failure: SeoulBusApiException) {
+                    if (failure.serverCode in setOf("IP_RATE_LIMITED","BUS_GATEWAY_RATE_LIMITED","RATE_LIMITER_UNAVAILABLE"))
+                        sharedRateBackoff.record(failure) else requestBackoff.record(failure)
+                    cache[key] = CachedBusResponse(attempt, failure = failure)
+                    throw failure
+                }
             }
-          }
         }
     }
 

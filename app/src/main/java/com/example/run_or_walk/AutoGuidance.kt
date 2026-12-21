@@ -104,6 +104,11 @@ fun RealtimeArrivalSnapshot.hasUsableOfficialEta(now: Long): Boolean =
         (receivedAtEpochMillis == null || receivedAtEpochMillis <= now + 60_000L && now - receivedAtEpochMillis <= 60_000L) &&
         firstArrivalAtEpochMillis > now
 
+/** Use the identity of the same source that calculateAutoGuidance will evaluate. */
+internal fun guidanceArrivalIdentity(live: RealtimeArrivalSnapshot?, timetable: TimetableArrivalEvidence?,
+    now: Long): OfficialBoardingIdentity? =
+    if (timetable != null && live?.hasUsableOfficialEta(now) != true) timetable.identity else live?.identity
+
 /** The next vehicle retains its own deadline; absent metadata uses the legacy shared lifetime. */
 internal fun RealtimeArrivalSnapshot.usableNextArrivalAt(now: Long): Long? =
     nextArrivalAtEpochMillis?.takeIf { it > now && it > firstArrivalAtEpochMillis &&
@@ -277,7 +282,9 @@ fun calculateAutoGuidance(
     ) {
         return unknown(AutoGuidanceUnknownReason.WALKING_STALE)
     }
-    if (walking.boardingIdentity != boarding.identity ||
+    // A timetable and a live train may have different service variants at one platform.
+    // Only the physical walk can be shared. The ETA above must match the selected train.
+    if (!walking.boardingIdentity.sameBoardingAccessAs(boarding.identity) ||
         !walking.origin.isValidCoordinate() || !walking.destination.isValidCoordinate() ||
         distanceMeters(walking.origin, location.point) > policy.maxWalkingOriginDistanceMeters ||
         distanceMeters(walking.destination, boarding.point) > policy.maxWalkingDestinationDistanceMeters

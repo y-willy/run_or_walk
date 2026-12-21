@@ -45,6 +45,8 @@ import androidx.lifecycle.withResumed
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.run_or_walk.ui.theme.RUN_or_WALKTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -103,14 +105,14 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val kakaoRepository = remember { KakaoApiRepository(BuildConfig.KAKAO_REST_KEY) }
-    val subwayRepository = remember { SeoulSubwayRepository(context) }
-    val timetableRepository = remember { OfficialTimetableRepository(context) }
+    val subwayRepository = session.subwayRepository
+    val timetableRepository = session.timetableRepository
     val timetableAnalyzer = remember { SubwayTimetableAnalyzer(timetableRepository) }
     val arrivalHistory = remember { SubwayArrivalHistory(context) }
     val timetableCalendar = remember { OfficialServiceCalendar(context) }
-    val busRepository = remember { SeoulBusRepository() }
-    val gyeonggiRepository = remember { GyeonggiBusRepository() }
-    val gyeonggiLookupRepository = remember { GyeonggiBusLookupRepository() }
+    val busRepository = session.busRepository
+    val gyeonggiRepository = session.gyeonggiRepository
+    val gyeonggiLookupRepository = session.gyeonggiLookupRepository
     val verifiedBusProviders = remember { mutableMapOf<Pair<String,MapPoint?>,OfficialBoardingIdentity>() }
     val screens = session.screens
     val mode = session.mode
@@ -565,8 +567,10 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
                         if (!automatic) target.confirmedServiceIdentity = matched.identity
                         var arrivalStatus: String? = null
                         try {
+                            val started = SystemClock.elapsedRealtime()
                             val arrivals = busRepository.arrivals(stop,matched)
                             if (!stillSelected()) return@launch
+                            target.lastArrivalPollElapsedMillis = started
                             target.applyBusArrivals(arrivals,displayClock.now())
                             target.arrivalRequestFailed = false
                             if (arrivals.isEmpty()) arrivalStatus = "선택한 노선에 현재 도착 예정 차량이 없어요."
@@ -621,7 +625,7 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
                 val choice = target.selectedRoute?.kakao
                 val matched = if (automatic && boarding != null) resolveOfficialSeoulBusStop(stops,boarding) else null
                 val evidence = if (automatic && matched == null && choice != null && physical.size in 1..3)
-                    physical.map { stop ->
+                    physical.mapBusCandidates { stop ->
                         val routes = busRepository.routes(stop)
                         if (routes.any { it.supported && normalizeBusRouteName(it.name) == normalizeBusRouteName(choice.serviceName) })
                             seoulRouteFound = true
@@ -637,13 +641,10 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
                         evidence.first { it.first.stopId == option.stop.stopId }.second,option.route)
                     return@launch
                 }
-                val paths = mutableMapOf<String,List<OfficialSeoulBusRouteStop>>()
-                if (evidence.isNotEmpty() && choice != null) {
-                    for ((stop,routes) in evidence) {
-                        val route = resolveOfficialSeoulBusRoute(routes,stop.stopId,choice.serviceName) ?: continue
-                        if (route.routeId !in paths) paths[route.routeId] = busRepository.routeStops(route.routeId)
-                    }
-                }
+                if (!active()) return@launch
+                val paths = officialOptions.map { it.route.routeId }.distinct().mapBusCandidates { id ->
+                    id to busRepository.routeStops(id)
+                }.toMap()
                 if (!active()) return@launch
                 val routeMatch = if (choice != null && boarding != null)
                     resolveSeoulBusBoarding(evidence,boarding,choice,paths) else null
@@ -796,18 +797,17 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
         if (target.liveRetryAtEpochMillis?.let { it > displayClock.now() } == true) return
         val binding = target.confirmedServiceIdentity
         if (route.stopId != stop.stopId || !route.supported) return
+        val elapsed = SystemClock.elapsedRealtime()
+        val previous = target.lastArrivalPollElapsedMillis
+        if (!force && previous != null && elapsed - previous in 0L until 30_000L) return
         val generation = target.beginLiveRequest()
         fun active() = target.acceptsLiveResponse(generation) && isActiveTarget(target) &&
             target.selectedBusStop == stop && target.selectedBusRoute == route &&
             target.boarding == boarding && target.confirmedServiceIdentity == binding
         try {
-            val elapsed = SystemClock.elapsedRealtime()
-            val previous = target.lastArrivalPollElapsedMillis
-            val arrivals = if (force || previous == null || elapsed - previous >= 30_000L) {
-                target.lastArrivalPollElapsedMillis = elapsed
-                busRepository.arrivals(stop, route)
-            } else target.busArrivalOptions
+            val arrivals = busRepository.arrivals(stop, route)
             if (!active()) return
+            target.lastArrivalPollElapsedMillis = elapsed
             target.applyBusArrivals(arrivals,displayClock.now())
             target.arrivalRequestFailed = false
             target.liveRetryAtEpochMillis = null
@@ -960,73 +960,9 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
             if (target.liveError == null) target.liveError = "서버의 재조회 대기 시간 이후 자동으로 다시 확인해요."
             return
         }
-        val selected = target.selectedArrival
-        val binding = target.confirmedServiceIdentity
-        var expectedSelection = selected?.let { it.identity to it.trainId }
-        val generation = target.beginLiveRequest()
-        fun active() = target.acceptsLiveResponse(generation) && isActiveTarget(target) &&
-            target.selectedStation == station && target.boarding == boarding &&
-            target.confirmedServiceIdentity == binding &&
-            target.selectedArrival?.let { it.identity to it.trainId } == expectedSelection
-        try {
-            val elapsed = SystemClock.elapsedRealtime()
-            val lastPoll = target.lastArrivalPollElapsedMillis
-            val shouldFetch = force || lastPoll == null || elapsed - lastPoll >= 30_000L
-            val arrivals = if (shouldFetch) {
-                target.lastArrivalPollElapsedMillis = elapsed
-                subwayRepository.arrivals(station)
-            } else target.arrivalOptions
-            if (!active()) return
-            target.arrivalOptions = arrivals
-            if(arrivals.isEmpty()) { target.clearMissingSubwayArrival();expectedSelection=null }
-            target.arrivalResponseAtEpochMillis = arrivals.mapNotNull { it.gatewayFetchedAtEpochMillis ?: it.snapshot.receivedAtEpochMillis }.maxOrNull() ?: displayClock.now()
-            target.liveRetryAtEpochMillis = null
-            val refreshed = if(target.subwayChoice != null) arrivals.firstOrNull { target.subwayChoice?.matches(it) == true }
-                else chooseMatchingSubwayArrival(binding, arrivals, displayClock.now())
-            if (binding == null) {
-                val auto = resolveAutomaticSubwayIdentity(target.subwayDirectionRoute,
-                    arrivals, displayClock.now())
-                if (auto != null) {
-                    val first = chooseMatchingSubwayArrival(auto, arrivals, displayClock.now())
-                    if (first != null) {
-                        target.confirmedServiceIdentity = auto
-                        target.selectedArrival = first
-                        target.arrivalRequestFailed = false
-                        target.liveError = null
-                        target.detailsExpanded = false
-                        target.status = "승차역·호선·방향이 유일하게 일치해 실시간 차량을 연결했어요."
-                        return
-                    }
-                }
-                target.arrivalRequestFailed = false
-                target.liveError = if (arrivals.isEmpty()) "도착 예정 차량이 없어요."
-                    else subwayArrivalDiagnosticSummary(arrivals, displayClock.now())
-                return
-            }
-            // A confirmed full service identity is required before choosing an actual vehicle.
-            if (refreshed == null) {
-                target.arrivalRequestFailed = false
-                target.clearMissingSubwayArrival()
-                expectedSelection = null
-                target.liveError = subwayArrivalDiagnosticSummary(arrivals, displayClock.now())
-                    ?: "선택한 방향의 열차 정보가 없어요. 다른 방향을 확인하거나 다음 갱신을 기다려 주세요."
-                return
-            }
-            target.selectedArrival = refreshed
-            expectedSelection = refreshed.identity to refreshed.trainId
-            target.arrivalRequestFailed = false
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            if (active()) {
-                target.arrivalRequestFailed = true
-                target.liveRetryAtEpochMillis = (error as? SeoulSubwayApiException)?.retryAfterEpochMillis
-                target.liveError = (error as? SeoulSubwayApiException)?.message
-                    ?: "실시간 도착정보를 가져오지 못했어요. 네트워크 연결을 확인해 주세요."
-            }
-        } finally {
-            if (target.acceptsLiveResponse(generation)) target.liveLoading = false
-        }
+        target.refreshStationArrivals(station, boarding, SystemClock.elapsedRealtime(), force,
+            now = displayClock::now, stillActive = { isActiveTarget(target) && !isMonitored(target) },
+            fetch = subwayRepository::arrivals)
     }
 
     fun selectOfficialStation(target: JourneyScreenState, station: OfficialSubwayStation) {
@@ -1103,9 +1039,11 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
         runRequest(target, "장소를 찾고 있어요", "장소를 검색하지 못했어요",
             request = {
                 if (field != SearchField.STOP) kakaoRepository.searchPlaces(query).map(JourneyPlace::from)
-                else {
+                else supervisorScope {
                     val normalized = normalizeSeoulBusStopQuery(query)
                     val ars = normalized.matches(Regex("[0-9]{5}"))
+                    // A numeric ARS query only needs Seoul's official lookup.
+                    val places = if (ars) null else async { kakaoRepository.searchStops(query).map(JourneyPlace::from) }
                     try { officialStops += busRepository.searchStops(normalized) }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) {
@@ -1113,8 +1051,8 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
                         officialFailure = (error as? SeoulBusApiException)?.message ?: "서울 공식 정류소 조회에 실패했어요."
                     }
                     val officialPlaces = officialStops.mapNotNull { it.toJourneyPlace() }
-                    val otherPlaces = if (ars) emptyList() else try {
-                        kakaoRepository.searchStops(query).map(JourneyPlace::from)
+                    val otherPlaces = try {
+                        places?.await().orEmpty()
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) { if (officialPlaces.isEmpty()) throw error else emptyList() }
                     otherPlaces.filter { it.isSubwayStation } + officialPlaces + otherPlaces.filter { candidate ->
@@ -1487,12 +1425,16 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
         }
     }
     LaunchedEffect(screen, screen.selectedStation, screen.selectedBusStop, screen.selectedBusRoute,
-        screen.selectedGyeonggiMatch, screen.confirmedServiceIdentity, monitorKey) {
+        screen.selectedGyeonggiMatch, screen.subwayChoice, monitorKey) {
         if (screen.selectedStation != null && subwayRepository.isConfigured ||
             screen.selectedBusRoute != null && busRepository.isConfigured ||
             screen.selectedGyeonggiMatch != null && gyeonggiRepository.isConfigured) {
             lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                while (isActive) { refreshLive(screen); delay(30_000L) }
+                while (isActive) {
+                    val started = SystemClock.elapsedRealtime()
+                    refreshLive(screen)
+                    delay(arrivalPollDelay(started, screen.lastArrivalPollElapsedMillis, SystemClock.elapsedRealtime()))
+                }
             }
         }
     }
@@ -1514,8 +1456,8 @@ internal fun JourneyDashboardContent(lifecycleOwner: LifecycleOwner, session: Jo
     val activeSnapshot = retainedArrival?.snapshot ?: selectedSnapshot
     val stationArrivalInformation = stationSubwayArrivalInformation(analysis,now)
     val boarding = screen.boarding
-    val identity = if (monitored) monitoring.arrivals?.identity ?: estimatedArrivals?.identity ?: monitoring.request?.identity
-        else activeSnapshot?.identity ?: screen.activeArrivalIdentity ?: estimatedArrivals?.identity ?: screen.confirmedServiceIdentity
+    val identity = guidanceArrivalIdentity(activeSnapshot, estimatedArrivals, now)
+        ?: if (monitored) monitoring.request?.identity else screen.activeArrivalIdentity ?: screen.confirmedServiceIdentity
     val officialConnectionConfirmed = if (isBus) {
         val route = screen.selectedBusRoute
         (route != null && screen.selectedBusStop?.stopId == route.stopId && route.identity == identity &&

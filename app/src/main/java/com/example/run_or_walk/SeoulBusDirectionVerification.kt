@@ -1,6 +1,24 @@
 package com.example.run_or_walk
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.supervisorScope
+
+/** The same-name stop lists are already limited to three. Check two together and
+ * finish that pair before starting another request. A failed lookup must not turn
+ * an ambiguous match into a unique one, or cancel a sibling's provider evidence.
+ */
+internal suspend fun <T, R> List<T>.mapBusCandidates(query: suspend (T) -> R): List<R> {
+    if (size < 2) return map { query(it) }
+    return supervisorScope {
+        chunked(2).flatMap { batch ->
+            val requests = batch.map { candidate -> async { query(candidate) } }
+            requests.joinAll()
+            requests.map { it.await() }
+        }
+    }
+}
 
 /** Official route sequence remains authoritative; a failed lookup is not a confirmed direction. */
 internal suspend fun verifySeoulBusBoardingDirection(repository:SeoulBusRepository,
@@ -26,11 +44,11 @@ internal suspend fun verifySeoulBusBoardingDirection(repository:SeoulBusReposito
         val stops=repository.searchStops(name).filter {normalizeBusStopName(it.name)==normalizeBusStopName(name)}
             .distinctBy {it.stopId}
         if(stops.isEmpty() || stops.size>3) return false
-        val candidates=stops.flatMap {stop -> repository.routes(stop).filter {
+        val candidates=stops.mapBusCandidates {stop -> repository.routes(stop).filter {
             it.supported && it.stopId==stop.stopId && it.routeId==route.routeId &&
                 normalizeBusRouteName(it.name)==normalizeBusRouteName(route.name) &&
                 it.stopOrder.toIntOrNull()?.let {order -> order>previousOrder}==true
-        }}.distinctBy {it.stopId to it.stopOrder}
+        }}.flatten().distinctBy {it.stopId to it.stopOrder}
         val next=candidates.singleOrNull() ?: return false
         previousOrder=next.stopOrder.toInt()
     }

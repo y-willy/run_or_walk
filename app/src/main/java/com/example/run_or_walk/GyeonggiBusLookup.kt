@@ -4,6 +4,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
@@ -111,11 +113,23 @@ private fun gbisDistanceMeters(a: MapPoint, b: MapPoint): Double {
     return 2 * r * asin(sqrt(x.coerceIn(0.0, 1.0)))
 }
 
+internal suspend fun matchGyeonggiCandidates(
+    choice: KakaoTransitChoice, candidates: List<GyeonggiNearbyStop>,
+    via: suspend (String) -> List<GyeonggiStopRoute>
+): GyeonggiOfficialMatch? {
+    if (candidates.size !in 1..3) return null
+    val pairs = candidates.mapBusCandidates { stop ->
+        via(stop.stationId).map { route -> stop to route }
+    }
+    return resolveGyeonggiBusMatch(choice, pairs.flatten())
+}
+
 /** Uses a separate optional Worker secret for the GBIS bus-station service. */
 internal class GyeonggiBusLookupRepository(
     private val baseUrl: String = BuildConfig.SUBWAY_GATEWAY_URL
 ) {
     private val requestBackoff = GyeonggiRequestBackoff()
+    private val permits = Semaphore(2)
     private fun url(path: String): String {
         val uri = runCatching { URI(baseUrl) }.getOrNull()
         if (uri?.scheme != "https" || uri.host.isNullOrBlank() ||
@@ -124,7 +138,9 @@ internal class GyeonggiBusLookupRepository(
         return uri.toASCIIString().trimEnd('/') + path
     }
 
-    private suspend fun request(path: String): JSONObject = withContext(Dispatchers.IO) {
+    private suspend fun request(path: String): JSONObject = permits.withPermit { readResponse(path) }
+
+    private suspend fun readResponse(path: String): JSONObject = withContext(Dispatchers.IO) {
         requestBackoff.check(System.currentTimeMillis())
         val connection = URI(url(path)).toURL().openConnection() as HttpURLConnection
         try {
@@ -228,13 +244,6 @@ internal class GyeonggiBusLookupRepository(
         val candidates = nearbyMatches.ifEmpty {
             gyeonggiStopCandidates(choice, searchByName(choice.boardingStopName))
         }
-        // Limit lookup fan-out and refuse ambiguous large candidate sets.
-        if (candidates.isEmpty() || candidates.size > 3) return null
-        val pairs = buildList {
-            for (stop in candidates) {
-                for (route in via(stop.stationId)) add(stop to route)
-            }
-        }
-        return resolveGyeonggiBusMatch(choice, pairs)
+        return matchGyeonggiCandidates(choice, candidates, ::via)
     }
 }

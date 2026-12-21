@@ -6,7 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
@@ -23,6 +25,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.time.format.ResolverStyle
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /** IDs and names from TOPIS OA-12764's 2026-09-02 station catalog, without invented coordinates. */
 data class OfficialSubwayStation(
@@ -89,10 +92,7 @@ class SeoulSubwayRepository(
         applicationContext.assets.open("seoul_subway_stations.json")
             .bufferedReader(Charsets.UTF_8).use { parseSeoulSubwayStations(it.readText()) }
     }
-    private val requestMutex = Mutex()
-    private val requestBackoff = WorkerRequestBackoff()
-    // Keyed by the provider's request name: selecting another line at the same station reuses one call.
-    private val cache = mutableMapOf<String, CachedSeoulResponse>()
+    private val requests = SubwayStationRequests()
 
     val isConfigured: Boolean get() = runCatching {
         validateSubwayGatewaySetup(baseUrl, accessToken)
@@ -114,39 +114,7 @@ class SeoulSubwayRepository(
                     SeoulSubwayFailure.INVALID_RESPONSE
                 )
             }
-            requestMutex.withLock {
-                requestBackoff.check(System.currentTimeMillis())
-                currentCoroutineContext().ensureActive()
-                val attemptAt = System.nanoTime()
-                val previous = cache[station.name]
-                if (previous?.failure?.retryAfterEpochMillis?.let { it > System.currentTimeMillis() } == true) {
-                    throw requireNotNull(previous.failure)
-                }
-                if (previous != null && attemptAt - previous.attemptedAtNanos in
-                    0 until SEOUL_REQUEST_INTERVAL_NANOS
-                ) {
-                    previous.failure?.let { throw it }
-                    // Re-evaluate freshness, while preserving recptnDt from the cached source.
-                    return@withLock parseWorkerSubwayArrivals(
-                        requireNotNull(previous.body), station, System.currentTimeMillis()
-                    )
-                }
-                try {
-                    val body = request(base, station.name)
-                    val parsed = parseWorkerSubwayArrivals(body, station, System.currentTimeMillis())
-                    cache[station.name] = CachedSeoulResponse(attemptAt, body = body)
-                    parsed
-                } catch (cancelled: CancellationException) {
-                    // A cancelled request may have reached the provider; retain the polling interval.
-                    cache[station.name] = CachedSeoulResponse(attemptAt, failure = connectionFailure())
-                    throw cancelled
-                } catch (failure: SeoulSubwayApiException) {
-                    // A failure invalidates a previous success and is throttled too.
-                    requestBackoff.record(failure)
-                    cache[station.name] = CachedSeoulResponse(attemptAt, failure = failure)
-                    throw failure
-                }
-            }
+            requests.arrivals(station) { request(base, station.name) }
         }
 
     private suspend fun request(base: URI, stationName: String): String {
@@ -194,6 +162,52 @@ class SeoulSubwayRepository(
             throw connectionFailure()
         } finally {
             connection?.disconnect()
+        }
+    }
+}
+
+/** The Worker accepts a station name shared by all lines at that station. Store only the
+ * raw response so each caller still checks its own stop, line and current ETA validity. */
+internal class SubwayStationRequests(
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val nanoTime: () -> Long = System::nanoTime
+) {
+    private class StationSlot {
+        val mutex = Mutex()
+        var cached: CachedSeoulResponse? = null
+    }
+
+    private val stations = ConcurrentHashMap<String, StationSlot>()
+    private val permits = Semaphore(2)
+    private val backoff = WorkerRequestBackoff()
+
+    suspend fun arrivals(station: OfficialSubwayStation, fetch: suspend () -> String): List<OfficialSubwayArrival> {
+        val slot = stations.getOrPut(station.name) { StationSlot() }
+        return slot.mutex.withLock {
+            currentCoroutineContext().ensureActive()
+            backoff.check(nowMillis())
+            val previous = slot.cached
+            if (previous != null && nanoTime() - previous.attemptedAtNanos in 0 until SEOUL_REQUEST_INTERVAL_NANOS) {
+                previous.failure?.let { throw it }
+                return@withLock parseWorkerSubwayArrivals(requireNotNull(previous.body), station, nowMillis())
+            }
+            permits.withPermit {
+                // Another station may have received Retry-After while this request was queued.
+                currentCoroutineContext().ensureActive()
+                backoff.check(nowMillis())
+                val attempt = nanoTime()
+                try {
+                    val body = fetch()
+                    val rows = parseWorkerSubwayArrivals(body, station, nowMillis())
+                    slot.cached = CachedSeoulResponse(attempt, body = body)
+                    rows
+                } catch (failure: SeoulSubwayApiException) {
+                    // Cancellation propagates without creating a failed lookup for the next screen.
+                    backoff.record(failure)
+                    slot.cached = CachedSeoulResponse(attempt, failure = failure)
+                    throw failure
+                }
+            }
         }
     }
 }
@@ -526,13 +540,15 @@ private fun java.io.Reader.readTextBounded(limit: Int): String {
     return String(buffer, 0, used)
 }
 
-/** Shared across station names/tabs, guarded by the repository mutex. */
+/** Shared across station names, including requests that finish out of order. */
 internal class WorkerRequestBackoff {
     private var blocked: SeoulSubwayApiException? = null
+    @Synchronized
     fun record(failure: SeoulSubwayApiException) {
         if ((failure.retryAfterEpochMillis ?: Long.MIN_VALUE) >
             (blocked?.retryAfterEpochMillis ?: Long.MIN_VALUE)) blocked = failure
     }
+    @Synchronized
     fun check(nowEpochMillis: Long) {
         blocked?.let {
             if ((it.retryAfterEpochMillis ?: 0L) > nowEpochMillis) throw it

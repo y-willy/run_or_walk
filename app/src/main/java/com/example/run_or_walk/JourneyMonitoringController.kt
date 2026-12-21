@@ -167,7 +167,8 @@ internal fun monitoringSelectionHandover(state: JourneyMonitoringState, request:
         ?: chooseMatchingSubwayArrival(request.identity,state.subwayObservations.filter {
             request.subwayChoice?.matches(it) != false },now)
     val seed = state.copy(request=request,arrivals=arrivals?.snapshot,assessment=null,
-        walkingRoute=state.walkingRoute?.copy(boardingIdentity=request.identity))
+        walkingRoute=state.walkingRoute?.takeIf { it.boardingIdentity.sameBoardingAccessAs(request.identity) }
+            ?.copy(boardingIdentity=request.identity))
     return monitoringStateWithSettings(seed,request,now,locationPermissionGranted)
 }
 
@@ -195,9 +196,9 @@ internal fun monitoringStateWithSettings(
             distanceMeters=distance)
     }
     val evidence = selectTimetableEvidence(state.timetableAnalysis, nowEpochMillis,request.subwayChoice)
-    val identity = currentArrival?.identity ?: evidence?.identity ?: request.identity
+    val identity = guidanceArrivalIdentity(currentArrival, evidence, nowEpochMillis) ?: request.identity
     val assessment = calculateMovementGuidance(AutoGuidanceInput(state.location,
-        GuidanceBoarding(identity, request.boardingPoint, true), walking?.copy(boardingIdentity = identity), currentArrival,
+        GuidanceBoarding(identity, request.boardingPoint, true), walking, currentArrival,
         locationPermissionGranted, arrivalRequestFailed = state.arrivalRequestFailed,
         bufferSeconds = request.settings.bufferSeconds, timetableArrivals = evidence,
         furtherServiceEnded = state.assessment?.nextVehicleState == NextVehicleState.SERVICE_ENDED,

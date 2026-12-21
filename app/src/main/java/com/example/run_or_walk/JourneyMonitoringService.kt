@@ -352,8 +352,8 @@ class JourneyMonitoringService : Service() {
             }
             if (!failure) { lastArrivals = arrivals; lastVehicleId = vehicleId }
             val evidence = selectTimetableEvidence(timetableAnalysis, checkedAt,request.subwayChoice)
-            val currentIdentity = arrivals?.identity ?: evidence?.identity ?: request.identity
-            walking = walking?.copy(boardingIdentity = currentIdentity)
+            val currentIdentity = guidanceArrivalIdentity(arrivals, evidence, checkedAt) ?: request.identity
+            // Keep the saved walk bound to the GPS tracker's original selection across ETA polls.
             val walkingDistance=live.walkingDistanceMeters
             val providerWalking=live.providerWalkingSeconds
             if(walkingDistance!=null && providerWalking!=null) walking=walking?.copy(durationSeconds=

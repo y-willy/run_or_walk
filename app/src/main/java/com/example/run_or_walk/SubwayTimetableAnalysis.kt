@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import java.util.IdentityHashMap
 
 data class LinkedSubwayTimetableEstimate(
     val arrival: OfficialSubwayArrival,
@@ -52,6 +53,7 @@ internal suspend fun analyzeSubwayWithScheduleFallback(
     val live = try { analyze() }
     catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { null }
+    if (live != null && arrivals.isEmpty()) return@withContext live
     if (live != null && live.directionVerified && (live.estimates.isNotEmpty() ||
         live.matchingArrivals.any { it.snapshot.hasUsableOfficialEta(nowEpochMillis) })) return@withContext live
     // Incomplete live identity or timetable-candidate ambiguity must not suppress
@@ -200,22 +202,34 @@ class SubwayTimetableAnalyzer(
             return stationTables[day]
         }
         for (day in calendarDays) stationTable(day)
+        // The same station table can serve several live rows. Validate that exact
+        // in-memory table once per analysis, without hashing every trip and stop.
+        val validated = IdentityHashMap<OfficialTimetable, Boolean>()
+        fun valid(table: OfficialTimetable) = validated.getOrPut(table) { table.isStructurallyValid() }
         // Kakao can omit intermediate stations or list transfers in a different format.
         // Use the publisher's actual boarding -> alighting calls when they prove ONE direction.
+        // A missing waypoint only needs one full direction check per service day.
+        val endpointDirections = mutableMapOf<OfficialTimetableCalendarDay, Set<String>>()
         fun verifiedRoutePath(trip: OfficialTimetableTrip, day: OfficialTimetableCalendarDay): Boolean {
             if (!provesBoardingPath(trip, station.stopId, endpoint, emptyList())) return false
             if (provesBoardingPath(trip, station.stopId, endpoint, waypointNames)) return true
-            val all = stationTables[day]?.trips.orEmpty()
-                .filter { provesBoardingPath(it, station.stopId, endpoint, emptyList()) }
-            return all.map { it.directionId }.distinct().singleOrNull() == trip.directionId
+            val directions = endpointDirections.getOrPut(day) {
+                stationTables[day]?.trips.orEmpty().asSequence()
+                    .filter { provesBoardingPath(it, station.stopId, endpoint, emptyList()) }
+                    .map { it.directionId }.toSet()
+            }
+            return directions.singleOrNull() == trip.directionId
         }
         suspend fun scheduleFallback(): List<LinkedSubwayTimetableEstimate> {
             val exactPath = mutableListOf<LinkedSubwayTimetableEstimate>()
             val endpointPath = mutableListOf<LinkedSubwayTimetableEstimate>()
             for (day in calendarDays) {
                 val table = stationTable(day) ?: continue
-                if (!table.isStructurallyValid() || table.source.publishedAtEpochMillis > nowEpochMillis) continue
+                if (!valid(table) || table.source.publishedAtEpochMillis > nowEpochMillis) continue
                 for (trip in table.trips) {
+                    val stop = trip.stops.singleOrNull { it.stopId == station.stopId } ?: continue
+                    val at = stop.arrivalAtEpochMillis ?: stop.departureAtEpochMillis ?: continue
+                    if (at <= nowEpochMillis || at - nowEpochMillis > 3_600_000L) continue
                     // The published boarding-to-alighting call sequence establishes direction.
                     // Kakao's displayed intermediate names are useful when they match, but a
                     // missing/abbreviated waypoint must not hide a published departure time.
@@ -224,9 +238,6 @@ class SubwayTimetableAnalyzer(
                             decoratedTrainNumberMatches(arrival.trainId,trip.trainNo) &&
                             arrival.sourceReceivedAtEpochMillis?.let { nowEpochMillis-it in -60_000L..300_000L } == true &&
                             (arrival.arrivalCode in setOf("0","1","2") || positionBeyondBoarding(arrival,trip,station.stopId)) }) continue
-                    val stop = trip.stops.singleOrNull { it.stopId == station.stopId } ?: continue
-                    val at = stop.arrivalAtEpochMillis ?: stop.departureAtEpochMillis ?: continue
-                    if (at <= nowEpochMillis || at - nowEpochMillis > 3_600_000L) continue
                     val identity = OfficialBoardingIdentity("seoul", station.stopId, station.routeId,
                         trip.directionId, "schedule:${trip.routePatternId}")
                     val estimate = OfficialTimetableEstimate(identity, trip.trainNo, trip.serviceDate,
@@ -288,7 +299,7 @@ class SubwayTimetableAnalyzer(
                 val candidates = mutableListOf<Candidate>()
                 for (day in calendarDays) {
                     val table = stationTables[day] ?: continue
-                    if (!table.isStructurallyValid() || table.identityAuthority != "seoul" ||
+                    if (!valid(table) || table.identityAuthority != "seoul" ||
                         table.source.publishedAtEpochMillis > nowEpochMillis) continue
                     for (trip in table.trips) {
                         if (trip.routeId != station.routeId || trip.serviceDate != day.serviceDate || trip.dayType != day.dayType ||
@@ -359,12 +370,11 @@ class SubwayTimetableAnalyzer(
                 val hasTrainNumber = validTimetableText(arrival.trainId)
                 val exact = if (hasTrainNumber) loader(station.routeId, arrival.trainId, calendarDay.serviceDate,
                     calendarDay.dayType, calendarDay.sourceVersion, false)
-                    else stationLoader?.invoke(station.routeId, station.stopId, calendarDay.serviceDate,
-                        calendarDay.dayType, calendarDay.sourceVersion, false)
+                    else stationTable(calendarDay)
                 val exactRows = exact?.trips.orEmpty().filter { it.trainNo == arrival.trainId }
                 val table = if (!hasTrainNumber || exactRows.isNotEmpty()) exact else loader(station.routeId, arrival.trainId,
                     calendarDay.serviceDate, calendarDay.dayType, calendarDay.sourceVersion, true)
-                if (table == null || !table.isStructurallyValid() || table.identityAuthority != "seoul") continue
+                if (table == null || !valid(table) || table.identityAuthority != "seoul") continue
                 val candidates = table.trips.filter { trip ->
                     trip.routeId == station.routeId && trip.serviceDate == calendarDay.serviceDate &&
                         trip.dayType == calendarDay.dayType && trip.directionId == arrival.identity.directionId &&
@@ -397,7 +407,7 @@ class SubwayTimetableAnalyzer(
                 }) {
                 for (calendarDay in calendarDays) {
                     val table = stationTable(calendarDay) ?: continue
-                    if (!table.isStructurallyValid() || table.identityAuthority != "seoul") continue
+                    if (!valid(table) || table.identityAuthority != "seoul") continue
                     val stationCandidates = table.trips.asSequence().filter { trip ->
                         trip.routeId == station.routeId && trip.serviceDate == calendarDay.serviceDate &&
                             trip.dayType == calendarDay.dayType &&
@@ -419,7 +429,7 @@ class SubwayTimetableAnalyzer(
             // vehicle-ID match. Missing optional train numbers must not erase that ETA.
             if (allCandidates.size != 1 && arrival.snapshot.hasUsableOfficialEta(nowEpochMillis)) {
                 val table = stationTable(calendarDays.first())
-                if (table != null && table.isStructurallyValid() && table.trips.any { trip ->
+                if (table != null && valid(table) && table.trips.any { trip ->
                         trip.directionId == arrival.identity.directionId &&
                             verifiedRoutePath(trip, calendarDays.first()) &&
                             declaredDestinationMatches(destination, trip, station.stopId) &&
@@ -493,26 +503,29 @@ internal fun reportedTimetableStationName(message: String): String? =
     Regex("^(?:\\[)?[0-9]+(?:])?\\s*번째\\s*전역\\s*\\(([^()\\r\\n]+)\\)$").matchEntire(message.trim())
         ?.groupValues?.get(1)?.trim()?.takeIf(::validTimetableText)
 
+private val stationWhitespace = Regex("\\s+")
+private val stationAnnotation = Regex("\\([^()]*\\)")
+private val trainNumberPattern = Regex("^(?:[KS])?([0-9]+)$")
+
 private fun timetableStationName(value: String): String {
-    val name = value.trim().replace(Regex("\\s+"), "")
-        .replace(Regex("\\([^()]*\\)"), "").removeSuffix("역")
+    val compact = if (value.any(Char::isWhitespace)) value.trim().replace(stationWhitespace, "") else value
+    val name = (if ('(' in compact) compact.replace(stationAnnotation, "") else compact).removeSuffix("역")
     return when (name) { "서울" -> "서울"; "이수" -> "총신대입구"; else -> name }
 }
 
 private fun provesBoardingPath(trip: OfficialTimetableTrip, boardingId: String,
     endpoint: String, waypointNames: List<String>): Boolean {
-    val boarding = trip.stops.withIndex().filter { it.value.stopId == boardingId }.singleOrNull() ?: return false
-    val destination = trip.stops.withIndex().filter {
+    val boarding = trip.stops.withIndex().singleOrNull { it.value.stopId == boardingId } ?: return false
+    val destination = trip.stops.withIndex().singleOrNull {
         timetableStationName(it.value.stopName) == endpoint
-    }.singleOrNull() ?: return false
+    } ?: return false
     if (destination.index <= boarding.index) return false
     if (waypointNames.isEmpty()) return true
     var previous = boarding.index - 1
     for (name in waypointNames) {
-        val matches = trip.stops.withIndex().filter {
-            timetableStationName(it.value.stopName) == name && it.index in boarding.index..destination.index
-        }
-        val index = matches.singleOrNull()?.index ?: return false
+        val index = (boarding.index..destination.index).singleOrNull {
+            timetableStationName(trip.stops[it].stopName) == name
+        } ?: return false
         if (index <= previous) return false
         previous = index
     }
@@ -541,9 +554,8 @@ private fun trainOperationMatches(trainType: String?, operation: OfficialTrainOp
 
 /** Explicit decoration grammar, followed by unique official path/destination matching above. */
 private fun decoratedTrainNumberMatches(realtime: String, scheduled: String): Boolean {
-    val pattern = Regex("^(?:[KS])?([0-9]+)$")
-    val liveDigits = pattern.matchEntire(realtime)?.groupValues?.get(1) ?: return false
-    val scheduleDigits = pattern.matchEntire(scheduled)?.groupValues?.get(1) ?: return false
+    val liveDigits = trainNumberPattern.matchEntire(realtime)?.groupValues?.get(1) ?: return false
+    val scheduleDigits = trainNumberPattern.matchEntire(scheduled)?.groupValues?.get(1) ?: return false
     return liveDigits.trimStart('0').ifEmpty { "0" } == scheduleDigits.trimStart('0').ifEmpty { "0" }
 }
 

@@ -9,7 +9,7 @@ internal class GuidanceStateTrace(private val source:String,
         arrivals:RealtimeArrivalSnapshot?,boarding:GuidanceBoarding?,display:WalkRoute?,
         revision:Long,request:Long,calculatedAt:Long?,now:Long,enabled:Boolean=BuildConfig.DEBUG) {
         if(!enabled) return
-        val identityMatches=boarding?.identity?.let {id -> walking?.boardingIdentity==id &&
+        val identityMatches=boarding?.identity?.let {id -> walking?.boardingIdentity?.sameBoardingAccessAs(id)==true &&
             (arrivals==null || arrivals.identity==id)}==true
         val key=listOf(assessment.status,assessment.unknownReason,walking?.fetchedAtEpochMillis,
             walking?.distanceMeters,walking?.durationSeconds,display,arrivals?.fetchedAtEpochMillis,

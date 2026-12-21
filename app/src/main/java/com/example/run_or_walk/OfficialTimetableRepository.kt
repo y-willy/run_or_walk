@@ -76,8 +76,7 @@ class OfficialTimetableRepository private constructor(
         val data = load(routeId, dayType) ?: return@withContext null
         val indexes = if (includeDecoratedTrainNumbers) {
             val digits = officialTimetableTrainDigits(trainNo) ?: return@withContext null
-            data.trainNumbers.asSequence().filter { officialTimetableTrainDigits(it) == digits }
-                .flatMap { data.indexesForTrain(it).asSequence() }.distinct().toList()
+            data.indexesForTrainDigits(digits)
         } else data.indexesForTrain(trainNo)
         data.forServiceDate(indexes, serviceDate, dayType, calendarSourceVersion)
     }
@@ -116,9 +115,9 @@ class OfficialTimetableRepository private constructor(
 
     /** Direct same-line destination linking stays available when the external route API fails. */
     suspend fun directStationChoice(station: OfficialSubwayStation, targetName: String,
-        day: OfficialTimetableCalendarDay): KakaoTransitChoice? {
+        day: OfficialTimetableCalendarDay): KakaoTransitChoice? = withContext(Dispatchers.Default) {
         val table = timetableForStation(station.routeId,station.stopId,day.serviceDate,day.dayType,day.sourceVersion)
-            ?: return null
+            ?: return@withContext null
         val target = timetableStationName(targetName)
         data class Path(val trip: OfficialTimetableTrip, val target: OfficialTimetableStop, val seconds: Int)
         val paths = table.trips.mapNotNull { trip ->
@@ -130,10 +129,10 @@ class OfficialTimetableRepository private constructor(
             val seconds = ((endAt-startAt)/1000L).takeIf { it in 1L..86400L }?.toInt() ?: return@mapNotNull null
             Path(trip,end,seconds)
         }
-        val direction = paths.map { it.trip.directionId }.distinct().singleOrNull() ?: return null
-        val targetId = paths.map { it.target.stopId }.distinct().singleOrNull() ?: return null
+        val direction = paths.map { it.trip.directionId }.distinct().singleOrNull() ?: return@withContext null
+        val targetId = paths.map { it.target.stopId }.distinct().singleOrNull() ?: return@withContext null
         val seconds = paths.map { it.seconds }.sorted().let { it[it.size/2] }
-        return KakaoTransitChoice(seconds,0,station.lineName,station.name,null,firstTransitType="SUBWAY",
+        KakaoTransitChoice(seconds,0,station.lineName,station.name,null,firstTransitType="SUBWAY",
             officialBoardingStopId=station.stopId,directionName=direction,
             firstLegStopNames=listOf(station.name,paths.first { it.target.stopId == targetId }.target.stopName),
             alightingStopName=paths.first().target.stopName)
@@ -163,9 +162,11 @@ class OfficialTimetableRepository private constructor(
     }
 }
 
+private val officialTrainNumber = Regex("[A-Za-z]*([0-9]+)[A-Za-z]*")
+
 /** A query key only. Keeping raw publisher trainNo on every trip is mandatory. */
 internal fun officialTimetableTrainDigits(trainNo: String): String? =
-    Regex("[A-Za-z]*([0-9]+)[A-Za-z]*").matchEntire(trainNo)?.groupValues?.get(1)
+    officialTrainNumber.matchEntire(trainNo)?.groupValues?.get(1)
         ?.trimStart('0')?.ifEmpty { "0" }
 
 internal data class IndexedTimetableStation(
@@ -185,7 +186,14 @@ internal class IndexedOfficialTimetable(
     private val trainIndex: JSONObject,
     private val stationIndex: JSONObject
 ) {
-    val trainNumbers: List<String> = trainIndex.keys().asSequence().toList()
+    // Group all matching raw train numbers once per cached line/day. A number can
+    // describe multiple paths, so the analyzer must still verify every candidate.
+    private val trainsByDigits by lazy {
+        trainIndex.keys().asSequence().groupBy(::officialTimetableTrainDigits)
+    }
+
+    fun indexesForTrainDigits(digits: String): List<Int> =
+        trainsByDigits[digits].orEmpty().flatMap(::indexesForTrain).distinct()
 
     fun indexesForTrain(trainNo: String): List<Int> = trainIndex.optJSONArray(trainNo).intList()
     fun indexesForStation(stopId: String): List<Int> = stationIndex.optJSONArray(stopId).intList()
@@ -276,8 +284,11 @@ private fun JSONArray?.intList(): List<Int> =
 
 private fun JSONArray.secondsAt(index: Int): Long? = if (isNull(index)) null else getLong(index)
 
+private val stationWhitespace = Regex("\\s+")
+private val stationAnnotation = Regex("\\([^()]*\\)")
+
 private fun timetableStationName(value: String): String {
-    var name = value.replace(Regex("\\s+"), "").replace(Regex("\\([^()]*\\)"), "")
+    var name = value.replace(stationWhitespace, "").replace(stationAnnotation, "")
     // The selected line is already exact; only a terminal 역 suffix is a station alias.
     if (name.endsWith("역") && name.length > 1) name = name.dropLast(1)
     return name

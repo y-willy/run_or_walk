@@ -125,4 +125,43 @@ class StationSubwayEtaRegressionTest {
         assertNotNull(result.toString(),selectTimetableEvidence(result,time))
         assertTrue(stationSubwayArrivalInformation(result,time)!!.contains("분"))
     }
+
+    @Test fun mangpoToJungangKeepsSameDeparturesWithAnUnrecognizedIntermediateStop() = runBlocking {
+        val weekday = OfficialTimetableCalendarDay(LocalDate.of(2026,10,26), OfficialServiceDayType.WEEKDAY, "government-2026")
+        val time = officialTimetableTimeAt(weekday.serviceDate, "17:44:00")!!
+        val route = repo.directStationChoice(station, "중앙역", weekday)!!
+        suspend fun departures(choice: KakaoTransitChoice) = analyzeSubwayWithScheduleFallback(
+            analyzer, station, choice, emptyList(), time, listOf(weekday))!!.estimates
+        val direct = departures(route)
+        assertTrue(direct.isNotEmpty())
+        assertTrue(direct.all { it.arrival.identity.directionId == "하행" })
+        assertEquals(direct, departures(route.copy(firstLegStopNames = listOf("망포", "미확인 경유역", "중앙"))))
+    }
+
+    @Test fun emptyStationResponseKeepsOnlyUnexpiredIndependentSchedule() = runBlocking {
+        val weekday = OfficialTimetableCalendarDay(LocalDate.of(2026,10,26), OfficialServiceDayType.WEEKDAY, "government-2026")
+        val time = officialTimetableTimeAt(weekday.serviceDate, "17:44:00")!!
+        val route = repo.directStationChoice(station, "중앙역", weekday)!!
+        val result = analyzeSubwayWithScheduleFallback(analyzer, station, route, emptyList(), time, listOf(weekday))!!
+        val first = result.estimates.first()
+        val place = JourneyPlace("boarding", station.name, "", MapPoint(127.05, 37.24), "SW8")
+        val screen = JourneyScreenState(FeatureMode.ROUTE).apply {
+            selectedStation = station
+            selectedRoute = JourneyTransitRoute("route", route)
+            boarding = place
+            timetableAnalysis = result
+            confirmedServiceIdentity = first.arrival.identity
+            selectedArrival = first.arrival
+        }
+        suspend fun emptyPoll(at: Long) = screen.refreshStationArrivals(station, place, 0L, true,
+            { at }, { true }) { emptyList() }
+        emptyPoll(time)
+        assertEquals(first.arrival, screen.selectedArrival)
+        assertEquals(first.estimate, selectTimetableEvidence(screen.timetableAnalysis, time)?.first)
+        assertFalse(screen.selectedArrival!!.snapshot.hasUsableOfficialEta(time))
+        assertNull(screen.liveError)
+        emptyPoll(result.estimates.maxOf { it.estimate.validUntilEpochMillis } + 1L)
+        assertNull(screen.selectedArrival)
+        assertNull(screen.timetableAnalysis)
+    }
 }
